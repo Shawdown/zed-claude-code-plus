@@ -1,5 +1,5 @@
 ### What's new in this release
-- Based on Zed v1.30.2.
+- Based on Zed v1.31.0.
 
 ### Features
 - Edit previous messages for agents that advertise `claudeCodePlus` truncate support (claude-agent-acp-plus 0.94.0-plus.6+).
