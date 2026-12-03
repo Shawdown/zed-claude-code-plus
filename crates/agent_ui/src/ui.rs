@@ -66,17 +66,7 @@ pub(crate) fn thinking_effort_trigger(
     let label = Label::new(label).size(LabelSize::Small).color(label_color);
     let chevron = Icon::new(icon).size(IconSize::XSmall).color(Color::Muted);
     let trigger = if standalone {
-        ButtonLike::new(id).child(
-            h_flex()
-                .gap_1()
-                .child(
-                    Icon::new(IconName::ThinkingMode)
-                        .size(IconSize::Small)
-                        .color(Color::Accent),
-                )
-                .child(label)
-                .child(chevron),
-        )
+        ButtonLike::new(id).child(h_flex().gap_1().child(label).child(chevron))
     } else {
         ButtonLike::new_rounded_right(id)
             .child(label)
