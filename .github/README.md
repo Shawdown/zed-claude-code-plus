@@ -6,6 +6,12 @@
 
 A fork of the [Zed](https://github.com/zed-industries/zed) editor (Rust) that makes Claude Code a first-class agent in Zed's Agent Panel. It shows what the terminal app and the VS Code extension show but stock Zed does not: plan usage limits, prompt cache state, background tasks, message editing and more.
 
+<p>
+  <img src="claude-plus/screenshots/plan-usage-and-background-tasks.png" alt="Agent Panel composer with the usage tooltip open: context window, cost, session and weekly plan limits with reset times; a background task and a running command with a Run in background link" width="560">
+  <br>
+  <img src="claude-plus/screenshots/prompt-cache.png" alt="Composer prompt cache indicator with the tooltip: prompt cache warm, about 60 min left" width="560">
+</p>
+
 It is the UI half of a pair. The agent half is [claude-agent-acp-plus](https://github.com/Shawdown/claude-agent-acp-plus), a fork of the [Agent Client Protocol](https://agentclientprotocol.com) adapter that runs Claude Code. The two talk over ACP extensions that each side advertises, so either one still works with the stock version of the other.
 
 ```
