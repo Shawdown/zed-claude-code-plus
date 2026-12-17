@@ -527,10 +527,12 @@ message Envelope {
     ResolveGlobalSkillPath resolve_global_skill_path = 502;
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
-    RunGitOperation run_git_operation = 505;
-    RunGitOperationResponse run_git_operation_response = 506;
-    PreviewGitOperation preview_git_operation = 507;
-    PreviewGitOperationResponse preview_git_operation_response = 508; // current max
+    ResourceApprovalRequest resource_approval_request = 505;
+    ResourceApprovalResponse resource_approval_response = 506;
+    RunGitOperation run_git_operation = 507;
+    RunGitOperationResponse run_git_operation_response = 508;
+    PreviewGitOperation preview_git_operation = 509;
+    PreviewGitOperationResponse preview_git_operation_response = 510; // current max
   }
 
   reserved 87 to 88;
@@ -627,4 +629,13 @@ message SpawnKernelResponse {
 message KillKernel {
   string kernel_id = 1;
   uint64 project_id = 2;
+}
+
+message ResourceApprovalRequest {
+  uint64 project_id = 1;
+  string request_json = 2;
+}
+
+message ResourceApprovalResponse {
+  bool allowed = 1;
 }
