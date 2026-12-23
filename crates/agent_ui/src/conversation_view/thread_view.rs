@@ -63,7 +63,7 @@ use super::subagent_card::{
     AcpSubagentCard, SubagentCardId, SubagentCardState, SubagentStatus, acp_subagent_card,
 };
 use super::*;
-use acp_thread::{BackgroundTaskReference, BackgroundTaskStatus};
+use acp_thread::{BackgroundTaskReference, BackgroundTaskStatus, ClientUserMessageId};
 
 /// How a parent's view names a subagent. An ACP parent's own title for the subagent
 /// describes it in that view, so it wins over the subagent's title for itself.
@@ -871,6 +871,14 @@ pub struct TurnFields {
 enum QueuedMessageDispatchSource {
     Automatic,
     Manual,
+}
+
+enum QueuedMessageWithdrawal {
+    Edit {
+        attempt: Option<InputAttempt>,
+        cursor_offset: Option<usize>,
+    },
+    SendNow,
 }
 
 enum ThreadControlsPosition {
@@ -2374,6 +2382,14 @@ impl ThreadView {
             {
                 return;
             }
+            if self.message_queue.can_fast_track()
+                && let Some(id) = self.message_queue.first_id()
+                && self.message_queue.delivery_state(id).is_some()
+            {
+                self.message_queue.end_fast_track();
+                self.send_queued_message_now(id, window, cx);
+                return;
+            }
             if let Some(entry) = self.message_queue.try_fast_track(is_generating) {
                 self.dispatch_queued_entry(entry, QueuedMessageDispatchSource::Manual, window, cx);
             }
@@ -3154,11 +3170,234 @@ impl ThreadView {
             content,
             tracked_buffers,
             steer: false,
+            delivery: None,
             editor,
             _subscription: subscription,
         });
         self.sync_queue_flag_to_native_thread(cx);
+        self.deliver_queued_messages(window, cx);
         cx.notify();
+    }
+
+    fn steer_session(&self, cx: &App) -> Option<Rc<dyn acp_thread::AgentSessionSteer>> {
+        let thread = self.thread.read(cx);
+        thread.connection().steer(thread.session_id(), cx)
+    }
+
+    pub fn deliver_queued_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thread.read(cx).status() != acp_thread::ThreadStatus::Generating
+            || !self.message_queue.is_auto_processing()
+        {
+            return;
+        }
+        let Some(steer) = self.steer_session(cx) else {
+            return;
+        };
+        for id in self.message_queue.undelivered_ids() {
+            let Some(entry) = self.message_queue.entry_by_id(id) else {
+                continue;
+            };
+            let starts_with_command = entry.content.first().is_some_and(|block| {
+                matches!(block, acp_v2::ContentBlock::Text(text) if text.text.trim_start().starts_with('/'))
+            });
+            if starts_with_command
+                || !entry
+                    .content
+                    .iter()
+                    .all(acp_thread::content::can_convert_to_v1)
+                || self
+                    .thread
+                    .read(cx)
+                    .validate_prompt_content(&entry.content)
+                    .is_err()
+            {
+                break;
+            }
+            let content = entry.content.clone();
+            let client_user_message_id = ClientUserMessageId::new();
+            self.message_queue.set_delivery(
+                id,
+                Some(QueueEntryDelivery {
+                    client_user_message_id: client_user_message_id.clone(),
+                    state: QueueEntryDeliveryState::Sending,
+                }),
+            );
+            let outcome = steer.steer(client_user_message_id.clone(), content, cx);
+            cx.spawn_in(window, async move |this, cx| {
+                let outcome = outcome.await;
+                this.update_in(cx, |this, window, cx| {
+                    this.finish_queued_delivery(id, &client_user_message_id, outcome, window, cx);
+                })
+            })
+            .detach_and_log_err(cx);
+        }
+        cx.notify();
+    }
+
+    fn finish_queued_delivery(
+        &mut self,
+        id: QueueEntryId,
+        client_user_message_id: &ClientUserMessageId,
+        outcome: Result<acp_thread::SteerOutcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_pending = self
+            .message_queue
+            .entry_by_id(id)
+            .and_then(|entry| entry.delivery.as_ref())
+            .is_some_and(|delivery| {
+                delivery.client_user_message_id == *client_user_message_id
+                    && delivery.state == QueueEntryDeliveryState::Sending
+            });
+        if !is_pending {
+            return;
+        }
+        let is_generating = self.thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
+        let delivered = match outcome {
+            Ok(acp_thread::SteerOutcome::Injected | acp_thread::SteerOutcome::StartedNewTurn) => {
+                is_generating
+            }
+            Ok(acp_thread::SteerOutcome::PromptRequired) => false,
+            Err(error) => {
+                log::error!("Failed to send a queued message to the agent: {error:#}");
+                false
+            }
+        };
+        if delivered {
+            self.message_queue
+                .set_delivery_state(id, QueueEntryDeliveryState::Delivered);
+        } else {
+            self.message_queue.set_delivery(id, None);
+            if !is_generating {
+                self.send_queued_message_after_delivery_reverted(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_queued_message_after_delivery_reverted(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_first_editor_focused = self
+            .message_queue
+            .first()
+            .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window));
+        self.send_queued_message_after_generation_stopped(is_first_editor_focused, window, cx);
+    }
+
+    pub fn remove_echoed_queue_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(AgentThreadEntry::UserMessage(message)) =
+            self.thread.read(cx).entries().get(index)
+        else {
+            return;
+        };
+        let Some(id) = message
+            .client_id
+            .as_ref()
+            .and_then(|client_id| self.message_queue.id_for_delivery(client_id))
+        else {
+            return;
+        };
+        self.remove_from_queue(id, cx);
+        cx.notify();
+    }
+
+    fn withdraw_queued_deliveries(
+        &self,
+        deliveries: impl IntoIterator<Item = QueueEntryDelivery>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(steer) = self.steer_session(cx) else {
+            return;
+        };
+        for delivery in deliveries {
+            steer
+                .withdraw(delivery.client_user_message_id, cx)
+                .detach_and_log_err(cx);
+        }
+    }
+
+    pub fn delete_queued_message(&mut self, id: QueueEntryId, cx: &mut Context<Self>) {
+        if let Some(entry) = self.remove_from_queue(id, cx) {
+            self.withdraw_queued_deliveries(entry.delivery, cx);
+        }
+        cx.notify();
+    }
+
+    fn withdraw_queued_delivery_before(
+        &mut self,
+        id: QueueEntryId,
+        next: QueuedMessageWithdrawal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<QueuedMessageWithdrawal> {
+        let Some(delivery) = self
+            .message_queue
+            .entry_by_id(id)
+            .and_then(|entry| entry.delivery.clone())
+        else {
+            return Some(next);
+        };
+        if delivery.state == QueueEntryDeliveryState::Withdrawing {
+            return None;
+        }
+        let Some(steer) = self.steer_session(cx) else {
+            self.message_queue.set_delivery(id, None);
+            return Some(next);
+        };
+        self.message_queue
+            .set_delivery_state(id, QueueEntryDeliveryState::Withdrawing);
+        let withdrawn = steer.withdraw(delivery.client_user_message_id, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let withdrawn = withdrawn.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.message_queue.delivery_state(id)
+                    != Some(QueueEntryDeliveryState::Withdrawing)
+                {
+                    return;
+                }
+                let withdrawn = match withdrawn {
+                    Ok(withdrawn) => withdrawn,
+                    Err(error) => {
+                        this.handle_thread_error(error, cx);
+                        false
+                    }
+                };
+                let is_generating =
+                    this.thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
+                if !withdrawn && is_generating {
+                    this.message_queue
+                        .set_delivery_state(id, QueueEntryDeliveryState::Delivered);
+                    cx.notify();
+                    return;
+                }
+                this.message_queue.set_delivery(id, None);
+                match next {
+                    QueuedMessageWithdrawal::Edit {
+                        attempt,
+                        cursor_offset,
+                    } => {
+                        this.move_queued_message_to_main_editor(
+                            id,
+                            attempt,
+                            cursor_offset,
+                            window,
+                            cx,
+                        );
+                    }
+                    QueuedMessageWithdrawal::SendNow => {
+                        this.send_queued_message_now(id, window, cx);
+                    }
+                }
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+        cx.notify();
+        None
     }
 
     fn handle_queue_editor_event(
@@ -3289,6 +3528,9 @@ impl ThreadView {
         {
             return false;
         }
+        if self.message_queue.revert_delivered() {
+            cx.notify();
+        }
         if let Some(id) = self
             .message_queue
             .auto_send_candidate(is_first_editor_focused)
@@ -3314,6 +3556,12 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .withdraw_queued_delivery_before(id, QueuedMessageWithdrawal::SendNow, window, cx)
+            .is_none()
+        {
+            return;
+        }
         if !self.validate_queued_entry(id, cx) {
             return;
         }
@@ -3416,6 +3664,21 @@ impl ThreadView {
             );
             return false;
         }
+        let (attempt, cursor_offset) = match self.withdraw_queued_delivery_before(
+            id,
+            QueuedMessageWithdrawal::Edit {
+                attempt,
+                cursor_offset,
+            },
+            window,
+            cx,
+        ) {
+            Some(QueuedMessageWithdrawal::Edit {
+                attempt,
+                cursor_offset,
+            }) => (attempt, cursor_offset),
+            _ => return false,
+        };
         let Some(queued_message) = self.remove_from_queue(id, cx) else {
             return false;
         };
@@ -5162,7 +5425,13 @@ impl ThreadView {
             .into_any_element()
     }
 
-    fn clear_queue(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        let deliveries = self
+            .message_queue
+            .iter()
+            .filter_map(|entry| entry.delivery.clone())
+            .collect::<Vec<_>>();
+        self.withdraw_queued_deliveries(deliveries, cx);
         self.message_queue.clear();
         self.sync_queue_flag_to_native_thread(cx);
         cx.notify();
@@ -6196,7 +6465,12 @@ impl ThreadView {
                 let entry_id = entry.id;
                 let editor = &entry.editor;
                 let is_next = index == 0;
-                let (icon_color, tooltip_text) = if is_next {
+                let (icon_color, tooltip_text) = if entry.delivery.is_some() {
+                    (
+                        Color::Success,
+                        "Sent to the agent, which reads it after its current step",
+                    )
+                } else if is_next {
                     (Color::Accent, "Next in Queue")
                 } else {
                     (Color::Muted, "In Queue")
@@ -6302,8 +6576,7 @@ impl ThreadView {
                                         }
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_from_queue(entry_id, cx);
-                                        cx.notify();
+                                        this.delete_queued_message(entry_id, cx);
                                     })),
                             )
                             .child(
@@ -15645,8 +15918,7 @@ impl Render for ThreadView {
             }))
             .on_action(cx.listener(|this, _: &RemoveFirstQueuedMessage, _, cx| {
                 if let Some(id) = this.message_queue.first_id() {
-                    this.remove_from_queue(id, cx);
-                    cx.notify();
+                    this.delete_queued_message(id, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &EditFirstQueuedMessage, window, cx| {

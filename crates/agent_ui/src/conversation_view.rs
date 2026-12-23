@@ -2119,6 +2119,7 @@ impl ConversationView {
                     active.update(cx, |active, cx| {
                         active.sync_reported_activity(cx);
                         active.sync_generating_indicator(cx);
+                        active.deliver_queued_messages(window, cx);
                     });
                 }
                 self.dismiss_notification_if_resumed(false, cx);
@@ -2154,6 +2155,7 @@ impl ConversationView {
                         active.sync_elicitation_state_for_entry(index, window, cx);
                         active.sync_editor_mode(cx);
                         active.sync_generating_indicator(cx);
+                        active.remove_echoed_queue_entry(index, cx);
                     });
                 }
             }
@@ -2175,6 +2177,7 @@ impl ConversationView {
                         active.sync_elicitation_state_for_entry(*index, window, cx);
                         active.auto_expand_streaming_thought(cx);
                         active.sync_generating_indicator(cx);
+                        active.remove_echoed_queue_entry(*index, cx);
                     });
                 }
             }
@@ -7573,6 +7576,212 @@ pub(crate) mod tests {
                     assert!(view.in_flight_prompt(cx).is_none());
                 }
             });
+        }
+    }
+
+    async fn setup_steering_conversation(
+        cx: &mut TestAppContext,
+    ) -> (
+        StubAgentConnection,
+        Entity<ConversationView>,
+        acp_v2::SessionId,
+        &mut VisualTestContext,
+    ) {
+        let connection = StubAgentConnection::new().with_supports_steering(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let session_id = active_thread(&conversation_view, cx)
+            .read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        (connection, conversation_view, session_id, cx)
+    }
+
+    fn queue_text(
+        conversation_view: &Entity<ConversationView>,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        let text = text.to_string();
+        active_thread(conversation_view, cx).update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec![text.into()], vec![], window, cx);
+        });
+    }
+
+    fn queued_delivery_state(
+        conversation_view: &Entity<ConversationView>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<Option<QueueEntryDeliveryState>> {
+        active_thread(conversation_view, cx).read_with(cx, |view, _| {
+            view.message_queue
+                .iter()
+                .map(|entry| entry.delivery.as_ref().map(|delivery| delivery.state))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_queued_message_is_steered_and_removed_on_echo(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (connection, conversation_view, session_id, cx) = setup_steering_conversation(cx).await;
+
+        queue_text(&conversation_view, "follow-up", cx);
+        cx.run_until_parked();
+
+        let calls = connection.take_steer_calls();
+        assert_eq!(calls.len(), 1);
+        let (client_user_message_id, content) = calls.into_iter().next().expect("steer call");
+        assert_eq!(
+            content,
+            vec![acp_v2::ContentBlock::from("follow-up".to_string())]
+        );
+        assert_eq!(
+            queued_delivery_state(&conversation_view, cx),
+            vec![Some(QueueEntryDeliveryState::Delivered)]
+        );
+
+        cx.update(|_, cx| {
+            connection.send_update(
+                session_id.clone(),
+                acp_v1::SessionUpdate::UserMessageChunk(
+                    acp_v1::ContentChunk::new("follow-up".into())
+                        .message_id(acp_v1::MessageId::new(client_user_message_id.as_str())),
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+            assert!(view.message_queue.is_empty());
+            assert_eq!(view.thread.read(cx).status(), ThreadStatus::Generating);
+        });
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert!(connection.take_steer_calls().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_queued_message_steer_prompt_required_sends_after_stop(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (connection, conversation_view, session_id, cx) = setup_steering_conversation(cx).await;
+
+        let response = connection.defer_next_steer_response();
+        queue_text(&conversation_view, "follow-up", cx);
+        cx.run_until_parked();
+        assert_eq!(
+            queued_delivery_state(&conversation_view, cx),
+            vec![Some(QueueEntryDeliveryState::Sending)]
+        );
+        response
+            .send(Ok(acp_thread::SteerOutcome::PromptRequired))
+            .expect("steer response receiver");
+        cx.run_until_parked();
+        assert_eq!(queued_delivery_state(&conversation_view, cx), vec![None]);
+
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+            assert!(view.message_queue.is_empty());
+            assert!(matches!(
+                view.in_flight_prompt(cx).as_deref(),
+                Some([acp_v2::ContentBlock::Text(text)]) if text.text == "follow-up"
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_cancel_reverts_steered_queued_message(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (connection, conversation_view, _session_id, cx) =
+            setup_steering_conversation(cx).await;
+
+        queue_text(&conversation_view, "follow-up", cx);
+        cx.run_until_parked();
+        assert_eq!(connection.take_steer_calls().len(), 1);
+
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, _window, cx| view.cancel_generation(cx));
+        cx.run_until_parked();
+
+        assert_eq!(queued_delivery_state(&conversation_view, cx), vec![None]);
+        assert!(connection.take_withdraw_calls().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_deleting_steered_queued_message_withdraws_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (connection, conversation_view, _session_id, cx) =
+            setup_steering_conversation(cx).await;
+
+        queue_text(&conversation_view, "first follow-up", cx);
+        queue_text(&conversation_view, "second follow-up", cx);
+        cx.run_until_parked();
+        let steered = connection
+            .take_steer_calls()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(steered.len(), 2);
+
+        active_thread(&conversation_view, cx).update_in(cx, |view, _window, cx| {
+            let id = view.message_queue.first_id().expect("queued message");
+            view.delete_queued_message(id, cx);
+        });
+        assert_eq!(connection.take_withdraw_calls(), steered[..1].to_vec());
+
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, _window, cx| view.clear_queue(cx));
+        assert_eq!(connection.take_withdraw_calls(), steered[1..].to_vec());
+        assert!(queued_delivery_state(&conversation_view, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_editing_steered_queued_message_waits_for_withdraw(cx: &mut TestAppContext) {
+        init_test(cx);
+        for withdrawn in [true, false] {
+            let (connection, conversation_view, _session_id, cx) =
+                setup_steering_conversation(cx).await;
+            queue_text(&conversation_view, "follow-up", cx);
+            cx.run_until_parked();
+            assert_eq!(connection.take_steer_calls().len(), 1);
+
+            let response = connection.defer_next_withdraw_response();
+            active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
+                let id = view.message_queue.first_id().expect("queued message");
+                assert!(!view.move_queued_message_to_main_editor(id, None, None, window, cx));
+                assert!(!view.move_queued_message_to_main_editor(id, None, None, window, cx));
+            });
+            assert_eq!(connection.take_withdraw_calls().len(), 1);
+            assert_eq!(
+                queued_delivery_state(&conversation_view, cx),
+                vec![Some(QueueEntryDeliveryState::Withdrawing)]
+            );
+
+            response
+                .send(Ok(withdrawn))
+                .expect("withdraw response receiver");
+            cx.run_until_parked();
+
+            if withdrawn {
+                assert!(queued_delivery_state(&conversation_view, cx).is_empty());
+                assert_eq!(
+                    message_editor(&conversation_view, cx)
+                        .read_with(cx, |editor, cx| editor.text(cx)),
+                    "follow-up"
+                );
+            } else {
+                assert_eq!(
+                    queued_delivery_state(&conversation_view, cx),
+                    vec![Some(QueueEntryDeliveryState::Delivered)]
+                );
+            }
         }
     }
 

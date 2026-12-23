@@ -360,6 +360,14 @@ pub trait AgentConnection {
         None
     }
 
+    fn steer(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _cx: &App,
+    ) -> Option<Rc<dyn AgentSessionSteer>> {
+        None
+    }
+
     /// Returns the title the agent persisted, since it may normalize the supplied title.
     fn set_title(
         &self,
@@ -416,6 +424,29 @@ impl dyn AgentConnection {
 
 pub trait AgentSessionTruncate {
     fn run(&self, client_user_message_id: ClientUserMessageId, cx: &mut App) -> Task<Result<()>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SteerOutcome {
+    Injected,
+    StartedNewTurn,
+    PromptRequired,
+}
+
+pub trait AgentSessionSteer {
+    fn steer(
+        &self,
+        client_user_message_id: ClientUserMessageId,
+        content: Vec<acp_v2::ContentBlock>,
+        cx: &mut App,
+    ) -> Task<Result<SteerOutcome>>;
+
+    fn withdraw(
+        &self,
+        client_user_message_id: ClientUserMessageId,
+        cx: &mut App,
+    ) -> Task<Result<bool>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -1119,6 +1150,8 @@ mod test_support {
         close_sessions_on_release: bool,
         supports_set_title: bool,
         supports_truncate: bool,
+        supports_steering: bool,
+        steering: Arc<StubSteering>,
         agent_id: AgentId,
         telemetry_id: SharedString,
         prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
@@ -1134,6 +1167,14 @@ mod test_support {
     struct Session {
         thread: WeakEntity<AcpThread>,
         response_tx: Option<oneshot::Sender<acp_v1::StopReason>>,
+    }
+
+    #[derive(Default)]
+    struct StubSteering {
+        steer_calls: Mutex<Vec<(ClientUserMessageId, Vec<acp_v2::ContentBlock>)>>,
+        next_steer_responses: Mutex<VecDeque<oneshot::Receiver<Result<SteerOutcome>>>>,
+        withdraw_calls: Mutex<Vec<ClientUserMessageId>>,
+        next_withdraw_responses: Mutex<VecDeque<oneshot::Receiver<Result<bool>>>>,
     }
 
     impl Default for StubAgentConnection {
@@ -1171,6 +1212,8 @@ mod test_support {
                 close_sessions_on_release: true,
                 supports_set_title: true,
                 supports_truncate: true,
+                supports_steering: false,
+                steering: Default::default(),
                 agent_id: AgentId::new("stub"),
                 telemetry_id: "stub".into(),
                 prompt_capabilities_rx: watch::Receiver::constant(
@@ -1348,6 +1391,37 @@ mod test_support {
         pub fn with_supports_set_title(mut self, supports_set_title: bool) -> Self {
             self.supports_set_title = supports_set_title;
             self
+        }
+
+        pub fn with_supports_steering(mut self, supports_steering: bool) -> Self {
+            self.supports_steering = supports_steering;
+            self
+        }
+
+        pub fn take_steer_calls(&self) -> Vec<(ClientUserMessageId, Vec<acp_v2::ContentBlock>)> {
+            std::mem::take(&mut *self.steering.steer_calls.lock())
+        }
+
+        pub fn defer_next_steer_response(&self) -> oneshot::Sender<Result<SteerOutcome>> {
+            let (sender, receiver) = oneshot::channel();
+            self.steering
+                .next_steer_responses
+                .lock()
+                .push_back(receiver);
+            sender
+        }
+
+        pub fn take_withdraw_calls(&self) -> Vec<ClientUserMessageId> {
+            std::mem::take(&mut *self.steering.withdraw_calls.lock())
+        }
+
+        pub fn defer_next_withdraw_response(&self) -> oneshot::Sender<Result<bool>> {
+            let (sender, receiver) = oneshot::channel();
+            self.steering
+                .next_withdraw_responses
+                .lock()
+                .push_back(receiver);
+            sender
         }
 
         pub fn with_supports_truncate(mut self, supports_truncate: bool) -> Self {
@@ -1676,6 +1750,18 @@ mod test_support {
             })
         }
 
+        fn steer(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            _cx: &App,
+        ) -> Option<Rc<dyn AgentSessionSteer>> {
+            self.supports_steering.then(|| {
+                Rc::new(StubAgentSessionSteer {
+                    steering: self.steering.clone(),
+                }) as Rc<dyn AgentSessionSteer>
+            })
+        }
+
         fn truncate(
             &self,
             _session_id: &acp_v2::SessionId,
@@ -1696,6 +1782,43 @@ mod test_support {
 
     struct StubAgentSessionClientUserMessageIds {
         connection: StubAgentConnection,
+    }
+
+    struct StubAgentSessionSteer {
+        steering: Arc<StubSteering>,
+    }
+
+    impl AgentSessionSteer for StubAgentSessionSteer {
+        fn steer(
+            &self,
+            client_user_message_id: ClientUserMessageId,
+            content: Vec<acp_v2::ContentBlock>,
+            cx: &mut App,
+        ) -> Task<Result<SteerOutcome>> {
+            self.steering
+                .steer_calls
+                .lock()
+                .push((client_user_message_id, content));
+            match self.steering.next_steer_responses.lock().pop_front() {
+                Some(response) => cx.spawn(async move |_| response.await?),
+                None => Task::ready(Ok(SteerOutcome::Injected)),
+            }
+        }
+
+        fn withdraw(
+            &self,
+            client_user_message_id: ClientUserMessageId,
+            cx: &mut App,
+        ) -> Task<Result<bool>> {
+            self.steering
+                .withdraw_calls
+                .lock()
+                .push(client_user_message_id);
+            match self.steering.next_withdraw_responses.lock().pop_front() {
+                Some(response) => cx.spawn(async move |_| response.await?),
+                None => Task::ready(Ok(true)),
+            }
+        }
     }
 
     impl AgentSessionClientUserMessageIds for StubAgentSessionClientUserMessageIds {

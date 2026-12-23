@@ -1,5 +1,5 @@
 ### What's new in this release
-- Based on Zed v1.33.0.
+- Messages queued while Claude is working are now sent to Claude right away and picked up at its next step, without cancelling the running tool, as in the VS Code extension. Deleting, editing or sending a queued message now withdraws it first if Claude has not read it yet.
 
 ### Features
 - Edit previous messages for agents that advertise `claudeCodePlus` truncate support (claude-agent-acp-plus 0.94.0-plus.6+).

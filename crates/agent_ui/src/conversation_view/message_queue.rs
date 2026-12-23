@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use acp_thread::ClientUserMessageId;
+
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -13,8 +15,22 @@ pub struct QueueEntry {
     /// instead of waiting for generation to fully complete. Only the front
     /// entry's value matters, since messages are delivered in FIFO order.
     pub steer: bool,
+    pub delivery: Option<QueueEntryDelivery>,
     pub editor: Entity<MessageEditor>,
     pub _subscription: Subscription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueEntryDeliveryState {
+    Sending,
+    Delivered,
+    Withdrawing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEntryDelivery {
+    pub client_user_message_id: ClientUserMessageId,
+    pub state: QueueEntryDeliveryState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +98,73 @@ impl MessageQueue {
 
     pub fn iter(&self) -> impl Iterator<Item = &QueueEntry> {
         self.entries.iter()
+    }
+
+    pub fn is_auto_processing(&self) -> bool {
+        self.processing_state == ProcessingState::AutoProcess
+    }
+
+    pub fn undelivered_ids(&self) -> Vec<QueueEntryId> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.delivery.is_none())
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    pub fn id_for_delivery(
+        &self,
+        client_user_message_id: &ClientUserMessageId,
+    ) -> Option<QueueEntryId> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.delivery.as_ref().is_some_and(|delivery| {
+                    delivery.client_user_message_id == *client_user_message_id
+                })
+            })
+            .map(|entry| entry.id)
+    }
+
+    pub fn delivery_state(&self, id: QueueEntryId) -> Option<QueueEntryDeliveryState> {
+        self.entry_by_id(id)?
+            .delivery
+            .as_ref()
+            .map(|delivery| delivery.state)
+    }
+
+    pub fn set_delivery(&mut self, id: QueueEntryId, delivery: Option<QueueEntryDelivery>) {
+        if let Some(entry) = self.entry_by_id_mut(id) {
+            entry.delivery = delivery;
+        }
+    }
+
+    pub fn set_delivery_state(&mut self, id: QueueEntryId, state: QueueEntryDeliveryState) {
+        if let Some(delivery) = self
+            .entry_by_id_mut(id)
+            .and_then(|entry| entry.delivery.as_mut())
+        {
+            delivery.state = state;
+        }
+    }
+
+    pub fn revert_delivered(&mut self) -> bool {
+        let mut reverted = false;
+        for entry in &mut self.entries {
+            if entry
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.state == QueueEntryDeliveryState::Delivered)
+            {
+                entry.delivery = None;
+                reverted = true;
+            }
+        }
+        reverted
+    }
+
+    pub fn end_fast_track(&mut self) {
+        self.can_fast_track = false;
     }
 
     pub fn can_fast_track(&self) -> bool {
@@ -159,7 +242,9 @@ impl MessageQueue {
     pub fn auto_send_candidate(&self, is_first_editor_focused: bool) -> Option<&QueueEntry> {
         if matches!(self.processing_state, ProcessingState::AutoProcess) && !is_first_editor_focused
         {
-            self.entries.front()
+            self.entries
+                .front()
+                .filter(|entry| entry.delivery.is_none())
         } else {
             None
         }

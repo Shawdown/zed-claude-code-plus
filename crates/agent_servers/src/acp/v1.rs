@@ -1876,6 +1876,28 @@ impl AgentConnection for AcpConnection {
         }))
     }
 
+    fn steer(
+        &self,
+        session_id: &acp_v2::SessionId,
+        _cx: &App,
+    ) -> Option<Rc<dyn acp_thread::AgentSessionSteer>> {
+        self.claude_code_plus_capability("clientUserMessageIds")?;
+        let capability = self.claude_code_plus_capability("steeredUserMessages")?;
+        let method = |key: &str, default: &str| {
+            capability
+                .get(key)
+                .and_then(|method| method.as_str())
+                .unwrap_or(default)
+                .to_string()
+        };
+        Some(Rc::new(AcpSessionSteer {
+            connection: self.connection.clone(),
+            session_id: session_id.clone(),
+            steer_method: method("method", DEFAULT_STEER_METHOD),
+            withdraw_method: method("withdrawMethod", DEFAULT_WITHDRAW_STEER_METHOD),
+        }))
+    }
+
     fn starts_new_thread_for_command(&self, command_name: &str) -> bool {
         self.claude_code_plus_capability("newThreadCommands")
             .and_then(|capability| capability.get("commands"))
@@ -2003,6 +2025,8 @@ const DEFAULT_TRUNCATE_METHOD: &str = "_claudeCodePlus/truncate";
 const DEFAULT_RUN_IN_BACKGROUND_METHOD: &str = "_claudeCodePlus/runInBackground";
 const DEFAULT_STOP_BACKGROUND_TASK_METHOD: &str = "_claudeCodePlus/stopBackgroundTask";
 const DEFAULT_BACKGROUND_TASK_OUTPUT_METHOD: &str = "_claudeCodePlus/backgroundTaskOutput";
+const DEFAULT_STEER_METHOD: &str = "_session/steering";
+const DEFAULT_WITHDRAW_STEER_METHOD: &str = "_claudeCodePlus/withdrawSteer";
 
 fn send_prompt(
     conn: ConnectionTo<Agent>,
@@ -2125,6 +2149,89 @@ impl acp_thread::AgentSessionTruncate for AcpSessionTruncate {
                 .await
                 .map_err(map_acp_error)?;
             Ok(())
+        })
+    }
+}
+
+struct AcpSessionSteer {
+    connection: ConnectionTo<Agent>,
+    session_id: acp_v2::SessionId,
+    steer_method: String,
+    withdraw_method: String,
+}
+
+#[derive(Deserialize)]
+struct SteerResponse {
+    outcome: acp_thread::SteerOutcome,
+}
+
+#[derive(Deserialize)]
+struct WithdrawSteerResponse {
+    withdrawn: bool,
+}
+
+impl acp_thread::AgentSessionSteer for AcpSessionSteer {
+    fn steer(
+        &self,
+        client_user_message_id: acp_thread::ClientUserMessageId,
+        content: Vec<acp_v2::ContentBlock>,
+        cx: &mut App,
+    ) -> Task<Result<acp_thread::SteerOutcome>> {
+        let prompt = match acp_thread::content::prompt_to_v1(acp_v2::PromptRequest::new(
+            self.session_id.clone(),
+            content,
+        )) {
+            Ok(prompt) => prompt.prompt,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = UntypedMessage::new(
+            &self.steer_method,
+            serde_json::json!({
+                "sessionId": self.session_id.0.as_ref(),
+                "prompt": prompt,
+                "_meta": {
+                    "steering": { "idleBehavior": "promptRequired" },
+                    CLAUDE_CODE_PLUS_META_KEY: {
+                        "clientUserMessageId": client_user_message_id.as_str(),
+                    },
+                },
+            }),
+        );
+        let conn = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let request = request.map_err(map_acp_error)?;
+            let response = conn
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            let response: SteerResponse = serde_json::from_value(response)?;
+            Ok(response.outcome)
+        })
+    }
+
+    fn withdraw(
+        &self,
+        client_user_message_id: acp_thread::ClientUserMessageId,
+        cx: &mut App,
+    ) -> Task<Result<bool>> {
+        let request = UntypedMessage::new(
+            &self.withdraw_method,
+            serde_json::json!({
+                "sessionId": self.session_id.0.as_ref(),
+                "clientUserMessageId": client_user_message_id.as_str(),
+            }),
+        );
+        let conn = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            let request = request.map_err(map_acp_error)?;
+            let response = conn
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(map_acp_error)?;
+            let response: WithdrawSteerResponse = serde_json::from_value(response)?;
+            Ok(response.withdrawn)
         })
     }
 }
